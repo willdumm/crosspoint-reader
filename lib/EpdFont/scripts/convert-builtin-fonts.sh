@@ -12,7 +12,9 @@ for size in ${NOTOSANS_FONT_SIZES[@]}; do
     font_name="notosans_${size}_$(echo $style | tr '[:upper:]' '[:lower:]')"
     font_path="../builtinFonts/source/NotoSans/NotoSans-${style}.ttf"
     output_path="../builtinFonts/${font_name}.h"
-    python fontconvert.py $font_name $size $font_path --2bit --compress --pnum --zopfli > $output_path
+    # Number Forms vulgar fractions (⅐ ⅑ ⅒ ⅓ ⅔ ⅕–⅞ ⅟): recipes use ⅓ and ⅛.
+    python fontconvert.py $font_name $size $font_path --2bit --compress --pnum --zopfli \
+      --additional-intervals 0x2150,0x215F > $output_path
     echo "Generated $output_path"
   done
 done

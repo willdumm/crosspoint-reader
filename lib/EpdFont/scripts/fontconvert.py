@@ -828,6 +828,7 @@ if compress:
         (0x2000, 0x206F),   # General Punctuation
         (0x2070, 0x209F),   # Superscripts & Subscripts
         (0x20A0, 0x20CF),   # Currency Symbols
+        (0x2150, 0x215F),   # Number Forms (vulgar fractions)
         (0x2190, 0x21FF),   # Arrows
         (0x2200, 0x22FF),   # Math Operators
         (0xFB00, 0xFB06),   # Alphabetic Presentation Forms (ligatures)
