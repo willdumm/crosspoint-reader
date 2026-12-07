@@ -51,6 +51,7 @@
 #include "util/ScreenshotUtil.h"
 #include "util/SlideSwitch.h"
 #include "util/Timezones.h"
+#include "util/WakeLog.h"
 
 #if CROSSPOINT_VECTOR_FONTS
 // Rendering (incl. FreeType TTF rasterization) runs on the Arduino loop task.
@@ -376,7 +377,7 @@ static bool loadSleepFrameBuffer() {
 // drain (at-least-once). The caller's WiFi shutdown tears the radio down
 // either way. Deferrable events already queued (reader.exit) ride along in
 // the same drain.
-static void drainSleepEventsOverWifi(bool interactive);
+static void drainSleepEventsOverWifi(bool interactive, char* status = nullptr, size_t statusLen = 0);
 
 static void deliverSleepPluginEvents(const bool allowNetwork) {
   // Activity-owned state must be queued before sleep.enter and before this
@@ -401,40 +402,62 @@ static void deliverSleepPluginEvents(const bool allowNetwork) {
   }
   pluginevents::emit(pluginevents::Event::SleepEnter, vars, varCount);
   if (!allowNetwork) return;
-  drainSleepEventsOverWifi(/*interactive=*/true);
+  char status[120] = "";
+  drainSleepEventsOverWifi(/*interactive=*/true, status, sizeof(status));
+  wakelog::note("sleep: %s", status);
 }
 
 // Delivers queued connect-flagged plugin events before deep sleep, joining the
 // last-used WiFi network if needed (bounded, skipped on low battery). An
 // interactive sleep shows the "Loading" popup during the join and handler
 // toasts; a timer-wake refresh draws nothing over the retained sleep screen.
-static void drainSleepEventsOverWifi(const bool interactive) {
+// When `status` is non-null it receives a one-line outcome for the wake log.
+static void drainSleepEventsOverWifi(const bool interactive, char* const status, const size_t statusLen) {
+  const auto report = [&](const char* fmt, auto... args) {
+    if (status && statusLen > 0) snprintf(status, statusLen, fmt, args...);
+  };
   GfxRenderer* const toastRenderer = interactive ? &renderer : nullptr;
   if (WiFi.status() == WL_CONNECTED) {
-    pluginevents::drain(toastRenderer);
+    const size_t delivered = pluginevents::drain(toastRenderer);
+    report("already on WiFi; delivered %u", static_cast<unsigned>(delivered));
     return;
   }
   // Any connect-flagged queued event justifies the join, not only
   // sleep.enter: reader.session is queued while reading and delivered on this
   // same sleep, and a progress-sync plugin usually subscribes to it alone.
-  if (!pluginevents::wantsConnectAny()) return;
-  if (powerManager.getBatteryPercentage() < 20) return;
+  if (!pluginevents::wantsConnectAny()) {
+    report("no connect event queued; no join");
+    return;
+  }
+  const uint16_t battery = powerManager.getBatteryPercentage();
+  if (battery < 20) {
+    report("battery %u%% < 20; no join", static_cast<unsigned>(battery));
+    return;
+  }
   // Sleep can be the first WiFi use since boot or deep-sleep wake.
   WIFI_STORE.loadFromFile();
   const auto cred = WIFI_STORE.findCredential(WIFI_STORE.getLastConnectedSsid());
-  if (!cred) return;
+  if (!cred) {
+    report("no saved credential for the last-used network; no join");
+    return;
+  }
 
   if (interactive) GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
   WiFi.mode(WIFI_STA);
   WiFi.begin(cred->ssid.c_str(), cred->password.c_str());
-  const unsigned long joinDeadline = millis() + 10000;
+  const unsigned long joinStart = millis();
+  const unsigned long joinDeadline = joinStart + 10000;
   while (WiFi.status() != WL_CONNECTED && millis() < joinDeadline) {
     delay(100);
   }
   if (WiFi.status() == WL_CONNECTED) {
+    const unsigned long joinMs = millis() - joinStart;
     trustedtime::startSync();  // snap the clock floor while the network is up
-    pluginevents::drain(toastRenderer);
+    const size_t delivered = pluginevents::drain(toastRenderer);
+    report("WiFi joined in %lu ms (rssi %d); delivered %u", joinMs, static_cast<int>(WiFi.RSSI()),
+           static_cast<unsigned>(delivered));
   } else {
+    report("WiFi join timed out after 10 s (status %d); delivery deferred", static_cast<int>(WiFi.status()));
     LOG_DBG("MAIN", "Sleep-event WiFi join timed out; deferring delivery");
   }
 }
@@ -480,17 +503,31 @@ static bool holdSleepWhileUsbPowered() {
 // overlay the retained page cannot be redrawn on a later wake, so they arm no
 // timer: a Quick Resume page stays exactly as the user left it. Below 20%
 // battery the refresh could not use WiFi anyway, so the reader stays asleep.
-static uint64_t plannedTimerWakeUs(const bool isQuickResumeSleep) {
-  if (isQuickResumeSleep) return 0;
+// Without a saved credential for the last-used network the refresh could
+// never join, so none is armed either. `context` labels the wake-log line.
+static uint64_t plannedTimerWakeUs(const bool isQuickResumeSleep, const char* const context) {
   const uint8_t mode = SETTINGS.sleepScreen;
+  const uint16_t battery = powerManager.getBatteryPercentage();
+  const unsigned usb = gpio.isUsbConnected() ? 1 : 0;
+  const auto none = [&](const char* why) -> uint64_t {
+    wakelog::note("%s: no timer (%s); sleep screen %u, battery %u%%, usb %u", context, why,
+                  static_cast<unsigned>(mode), static_cast<unsigned>(battery), usb);
+    return 0;
+  };
+  if (isQuickResumeSleep) return none("Quick Resume sleep");
   if (mode == CrossPointSettings::SLEEP_SCREEN_MODE::TRANSPARENT_CUSTOM ||
       mode == CrossPointSettings::SLEEP_SCREEN_MODE::COVER_TRANSPARENT) {
-    return 0;
+    return none("transparent sleep screen");
   }
-  if (!pluginevents::anyWakeSchedule()) return 0;
-  if (powerManager.getBatteryPercentage() < 20) return 0;
+  if (!pluginevents::anyWakeSchedule()) return none("no plugin wake schedule");
+  if (battery < 20) return none("battery < 20%");
+  WIFI_STORE.loadFromFile();
+  if (!WIFI_STORE.findCredential(WIFI_STORE.getLastConnectedSsid())) return none("no saved WiFi credential");
   const uint32_t seconds = pluginevents::nextWakeSeconds();
-  if (seconds > 0) LOG_INF("SLP", "Timer wake in %lu s", static_cast<unsigned long>(seconds));
+  if (seconds == 0) return none("schedule resolved to off");
+  LOG_INF("SLP", "Timer wake in %lu s", static_cast<unsigned long>(seconds));
+  wakelog::note("%s: timer armed for %lu s; sleep screen %u, battery %u%%, usb %u", context,
+                static_cast<unsigned long>(seconds), static_cast<unsigned>(mode), static_cast<unsigned>(battery), usb);
   return static_cast<uint64_t>(seconds) * 1000000ULL;
 }
 
@@ -524,7 +561,7 @@ void enterDeepSleep(bool fromTimeout = false) {
   APP_STATE.saveToFile();
 
   activityManager.goToSleep(fromTimeout);
-  const uint64_t timerWakeUs = plannedTimerWakeUs(isQuickResumeSleep);
+  const uint64_t timerWakeUs = plannedTimerWakeUs(isQuickResumeSleep, "sleep");
 
   if (isQuickResumeSleep) {
     saveSleepFrameBuffer();
@@ -610,11 +647,18 @@ void setupDisplayAndFonts(bool seamless = false) {
   trustedtime::note();
   deepSleepInProgress = true;
   const bool bluetoothStopped = bleturner::beforeSleep(2000);
+  wakelog::note("timer wake: battery %u%%, usb %u, bluetooth stopped %u",
+                static_cast<unsigned>(powerManager.getBatteryPercentage()), gpio.isUsbConnected() ? 1u : 0u,
+                bluetoothStopped ? 1u : 0u);
   pluginevents::emit(pluginevents::Event::SleepWake, nullptr, 0);
-  if (bluetoothStopped) drainSleepEventsOverWifi(/*interactive=*/false);
+  if (bluetoothStopped) {
+    char status[120] = "";
+    drainSleepEventsOverWifi(/*interactive=*/false, status, sizeof(status));
+    wakelog::note("timer wake: %s", status);
+  }
 
   activityManager.goToSleep(/*fromTimeout=*/false);
-  const uint64_t timerWakeUs = plannedTimerWakeUs(/*isQuickResumeSleep=*/false);
+  const uint64_t timerWakeUs = plannedTimerWakeUs(/*isQuickResumeSleep=*/false, "re-sleep");
 
   if (WiFi.getMode() != WIFI_MODE_NULL) {
     WiFi.disconnect(true);
@@ -764,6 +808,14 @@ void setup() {
                                   ? gpio.isToggleSwitchOn()
                                   : (SETTINGS.frontlightOn != 0 && SETTINGS.frontlightRestoreOnWake != 0);
   Frontlight.begin(SETTINGS.frontlightBrightness, SETTINGS.frontlightWarmth, restoreLightOn);
+
+  {
+    static constexpr const char* WAKE_NAMES[] = {"power button", "timer", "after flash", "after USB power", "other"};
+    const auto index = static_cast<size_t>(wakeupReason);
+    wakelog::note("boot: wake %s (reset reason %d, panic %u)",
+                  index < std::size(WAKE_NAMES) ? WAKE_NAMES[index] : "?", static_cast<int>(esp_reset_reason()),
+                  rebootedFromPanic ? 1u : 0u);
+  }
 
   switch (wakeupReason) {
     case HalGPIO::WakeupReason::PowerButton:

@@ -454,7 +454,7 @@ bool deliverLine(const DrainManifest& mf, const std::string& lineText, std::stri
 
 }  // namespace
 
-void drain(GfxRenderer* renderer, const size_t maxEvents) {
+size_t drain(GfxRenderer* renderer, const size_t maxEvents) {
   size_t budget = maxEvents;
   for (const auto& sub : subscribers) {
     if (budget == 0) break;
@@ -512,6 +512,7 @@ void drain(GfxRenderer* renderer, const size_t maxEvents) {
     }
     LOG_DBG("PEVT", "%s: drained (stalled=%d)", sub.name, stalled);
   }
+  return maxEvents - budget;
 }
 
 bool anyWakeSchedule() {

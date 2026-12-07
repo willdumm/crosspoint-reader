@@ -92,7 +92,8 @@ void emit(Event e, const Var* vars, size_t varCount);
 // leave the outbox; failures stay for the next drain. When `renderer` is
 // non-null, a handler's "toast" template is shown via the standard popup after
 // its request succeeds.
-void drain(GfxRenderer* renderer, size_t maxEvents = 4);
+// Returns the number of events delivered.
+size_t drain(GfxRenderer* renderer, size_t maxEvents = 4);
 
 // Timer wakes. A plugin that subscribes to "sleep.wake" may add a "wake"
 // section to its device.json asking the reader to wake from deep sleep on a
