@@ -376,6 +376,8 @@ static bool loadSleepFrameBuffer() {
 // drain (at-least-once). The caller's WiFi shutdown tears the radio down
 // either way. Deferrable events already queued (reader.exit) ride along in
 // the same drain.
+static void drainSleepEventsOverWifi(bool interactive);
+
 static void deliverSleepPluginEvents(const bool allowNetwork) {
   // Activity-owned state must be queued before sleep.enter and before this
   // same-sleep drain. The hook is idempotent with ordinary activity teardown.
@@ -399,8 +401,17 @@ static void deliverSleepPluginEvents(const bool allowNetwork) {
   }
   pluginevents::emit(pluginevents::Event::SleepEnter, vars, varCount);
   if (!allowNetwork) return;
+  drainSleepEventsOverWifi(/*interactive=*/true);
+}
+
+// Delivers queued connect-flagged plugin events before deep sleep, joining the
+// last-used WiFi network if needed (bounded, skipped on low battery). An
+// interactive sleep shows the "Loading" popup during the join and handler
+// toasts; a timer-wake refresh draws nothing over the retained sleep screen.
+static void drainSleepEventsOverWifi(const bool interactive) {
+  GfxRenderer* const toastRenderer = interactive ? &renderer : nullptr;
   if (WiFi.status() == WL_CONNECTED) {
-    pluginevents::drain(&renderer);
+    pluginevents::drain(toastRenderer);
     return;
   }
   // Any connect-flagged queued event justifies the join, not only
@@ -413,7 +424,7 @@ static void deliverSleepPluginEvents(const bool allowNetwork) {
   const auto cred = WIFI_STORE.findCredential(WIFI_STORE.getLastConnectedSsid());
   if (!cred) return;
 
-  GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
+  if (interactive) GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
   WiFi.mode(WIFI_STA);
   WiFi.begin(cred->ssid.c_str(), cred->password.c_str());
   const unsigned long joinDeadline = millis() + 10000;
@@ -422,7 +433,7 @@ static void deliverSleepPluginEvents(const bool allowNetwork) {
   }
   if (WiFi.status() == WL_CONNECTED) {
     trustedtime::startSync();  // snap the clock floor while the network is up
-    pluginevents::drain(&renderer);
+    pluginevents::drain(toastRenderer);
   } else {
     LOG_DBG("MAIN", "Sleep-event WiFi join timed out; deferring delivery");
   }
@@ -464,6 +475,25 @@ static bool holdSleepWhileUsbPowered() {
 }
 #endif
 
+// Microseconds until the next plugin-scheduled timer wake (see
+// pluginevents::nextWakeSeconds), or 0 for none. Sleep screens that keep or
+// overlay the retained page cannot be redrawn on a later wake, so they arm no
+// timer: a Quick Resume page stays exactly as the user left it. Below 20%
+// battery the refresh could not use WiFi anyway, so the reader stays asleep.
+static uint64_t plannedTimerWakeUs(const bool isQuickResumeSleep) {
+  if (isQuickResumeSleep) return 0;
+  const uint8_t mode = SETTINGS.sleepScreen;
+  if (mode == CrossPointSettings::SLEEP_SCREEN_MODE::TRANSPARENT_CUSTOM ||
+      mode == CrossPointSettings::SLEEP_SCREEN_MODE::COVER_TRANSPARENT) {
+    return 0;
+  }
+  if (!pluginevents::anyWakeSchedule()) return 0;
+  if (powerManager.getBatteryPercentage() < 20) return 0;
+  const uint32_t seconds = pluginevents::nextWakeSeconds();
+  if (seconds > 0) LOG_INF("SLP", "Timer wake in %lu s", static_cast<unsigned long>(seconds));
+  return static_cast<uint64_t>(seconds) * 1000000ULL;
+}
+
 // Enter deep sleep mode
 void enterDeepSleep(bool fromTimeout = false) {
   HalPowerManager::Lock powerLock;  // Ensure we are at normal CPU frequency for sleep preparation
@@ -494,6 +524,7 @@ void enterDeepSleep(bool fromTimeout = false) {
   APP_STATE.saveToFile();
 
   activityManager.goToSleep(fromTimeout);
+  const uint64_t timerWakeUs = plannedTimerWakeUs(isQuickResumeSleep);
 
   if (isQuickResumeSleep) {
     saveSleepFrameBuffer();
@@ -523,7 +554,7 @@ void enterDeepSleep(bool fromTimeout = false) {
   Storage.prepareForDeepSleep();
   LOG_DBG("MAIN", "Entering deep sleep");
 
-  powerManager.startDeepSleep(gpio, wakeOnHeldButton);
+  powerManager.startDeepSleep(gpio, wakeOnHeldButton, timerWakeUs);
 }
 
 void setupDisplayAndFonts(bool seamless = false) {
@@ -565,6 +596,35 @@ void setupDisplayAndFonts(bool seamless = false) {
   sdFontSystem.begin(renderer);
 
   LOG_DBG("MAIN", "Fonts setup");
+}
+
+// A plugin-scheduled timer wake (see plannedTimerWakeUs): fire sleep.wake,
+// deliver it without drawing anything over the retained sleep screen, redraw
+// the sleep screen (e.g. a freshly downloaded /sleep.bmp), re-arm and sleep.
+// The panel keeps showing the old sleep screen until the redraw. APP_STATE is
+// left alone, so the next power-button wake resumes exactly as before.
+// Never returns.
+[[noreturn]] static void timerWakeRefresh() {
+  LOG_INF("SLP", "Timer wake: refreshing the sleep screen");
+  setupDisplayAndFonts(/*seamless=*/true);
+  trustedtime::note();
+  deepSleepInProgress = true;
+  const bool bluetoothStopped = bleturner::beforeSleep(2000);
+  pluginevents::emit(pluginevents::Event::SleepWake, nullptr, 0);
+  if (bluetoothStopped) drainSleepEventsOverWifi(/*interactive=*/false);
+
+  activityManager.goToSleep(/*fromTimeout=*/false);
+  const uint64_t timerWakeUs = plannedTimerWakeUs(/*isQuickResumeSleep=*/false);
+
+  if (WiFi.getMode() != WIFI_MODE_NULL) {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+  }
+  halTiltSensor.deepSleep();
+  display.deepSleep();
+  Storage.prepareForDeepSleep();
+  powerManager.startDeepSleep(gpio, /*wakeOnHeldButton=*/false, timerWakeUs);
+  esp_restart();  // startDeepSleep() does not return; never fall into a normal boot half-asleep
 }
 
 void setup() {
@@ -719,10 +779,10 @@ void setup() {
       wakePowerReleasePending = true;
       break;
     case HalGPIO::WakeupReason::Timer:
-      // A timer wake is recorded but not acted on: it boots like any
-      // non-power-button wake until a consumer is added.
+      // A plugin-scheduled refresh: redraw the sleep screen and sleep again,
+      // without the splash, Home or reader.
       LOG_DBG("MAIN", "Wakeup reason: Timer");
-      break;
+      timerWakeRefresh();
     case HalGPIO::WakeupReason::AfterUSBPower:
       // Most devices return to sleep after a USB-powered cold boot.
       LOG_DBG("MAIN", "Wakeup reason: After USB Power");

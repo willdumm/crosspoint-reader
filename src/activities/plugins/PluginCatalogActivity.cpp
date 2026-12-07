@@ -526,7 +526,7 @@ void PluginCatalogActivity::enterPluginPicker() {
   // activity it can send off the device). Events precede the optional summary.
   static constexpr StrId EVENT_LABELS[] = {StrId::STR_EVENT_BOOK_OPEN, StrId::STR_EVENT_BOOK_CLOSE,
                                            StrId::STR_EVENT_READING_SESSION, StrId::STR_EVENT_DOWNLOAD,
-                                           StrId::STR_EVENT_SLEEP};
+                                           StrId::STR_EVENT_SLEEP, StrId::STR_EVENT_SLEEP /* sleep.wake */};
   static_assert(sizeof(EVENT_LABELS) / sizeof(EVENT_LABELS[0]) == static_cast<size_t>(pluginevents::Event::COUNT));
   for (auto& plugin : installedPlugins) {
     const uint8_t mask = pluginevents::subscriptionMask(plugin.name.c_str());
@@ -534,8 +534,13 @@ void PluginCatalogActivity::enterPluginPicker() {
     std::string events;
     for (size_t i = 0; i < std::size(EVENT_LABELS); i++) {
       if (!(mask & (1u << i))) continue;
+      const std::string label = I18N.get(EVENT_LABELS[i]);
+      if (events == label || events.find(", " + label) != std::string::npos ||
+          events.rfind(label + ", ", 0) == 0) {
+        continue;  // sleep.enter and sleep.wake share a label
+      }
       if (!events.empty()) events += ", ";
-      events += I18N.get(EVENT_LABELS[i]);
+      events += label;
     }
     char line[192];
     snprintf(line, sizeof(line), tr(STR_PLUGIN_RECEIVES_EVENTS), events.c_str());

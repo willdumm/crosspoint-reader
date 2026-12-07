@@ -52,6 +52,7 @@ enum class Event : uint8_t {
   ReaderSession,   // "reader.session"   vars: book, document, active-session summary
   BookDownloaded,  // "book.downloaded"  vars: path, title, plugin
   SleepEnter,      // "sleep.enter"      vars: book, percent, end_percent when sleeping from a reader, else none
+  SleepWake,       // "sleep.wake"       vars: none. Fired on a plugin-scheduled timer wake from deep sleep
   COUNT
 };
 
@@ -92,5 +93,21 @@ void emit(Event e, const Var* vars, size_t varCount);
 // non-null, a handler's "toast" template is shown via the standard popup after
 // its request succeeds.
 void drain(GfxRenderer* renderer, size_t maxEvents = 4);
+
+// Timer wakes. A plugin that subscribes to "sleep.wake" may add a "wake"
+// section to its device.json asking the reader to wake from deep sleep on a
+// schedule, fire sleep.wake (which, like sleep.enter, implies "connect"), and
+// sleep again:
+//
+//   "wake": { "every": "{cfg.refresh_every}", "at": "{cfg.refresh_at}" }
+//
+// Values take {cfg.*} templates; the format is in util/WakeSchedule.h.
+// Returns the seconds until the earliest wake any plugin asks for from now,
+// or 0 when none does. Reads each such plugin's device.json and config file.
+uint32_t nextWakeSeconds();
+
+// True when at least one plugin declares a "wake" section and subscribes to
+// sleep.wake (reflects the last refreshSubscriptions()).
+bool anyWakeSchedule();
 
 }  // namespace pluginevents

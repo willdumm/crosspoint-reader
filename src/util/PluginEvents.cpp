@@ -14,13 +14,14 @@
 
 #include "PluginHttp.h"
 #include "PluginLocations.h"
+#include "WakeSchedule.h"
 #include "components/UITheme.h"
 #include "network/ProtectedPaths.h"
 
 namespace {
 
 constexpr const char* EVENT_NAMES[] = {"reader.open", "reader.exit", "reader.session", "book.downloaded",
-                                       "sleep.enter"};
+                                       "sleep.enter", "sleep.wake"};
 static_assert(sizeof(EVENT_NAMES) / sizeof(EVENT_NAMES[0]) == static_cast<size_t>(pluginevents::Event::COUNT),
               "event name table out of sync");
 
@@ -43,6 +44,7 @@ struct Subscriber {
   char dir[64] = {0};       // "<root>/<name>"
   uint8_t mask = 0;         // bit per Event
   uint8_t connectMask = 0;  // events whose handler declares "connect": true
+  bool hasWake = false;     // device.json has a "wake" section (and sleep.wake is subscribed)
   // Hash of each handler's "require_meta" key, 0 = unfiltered. A hash keeps
   // emit() free of manifest reads; a collision only queues an extra event.
   uint32_t metaKeyHash[static_cast<size_t>(pluginevents::Event::COUNT)] = {};
@@ -99,6 +101,7 @@ void refreshSubscriptions() {
     // hundred bytes here instead of a full document.
     JsonDocument filter;
     filter["events"] = true;
+    filter["wake"] = true;
     JsonDocument doc;
     if (deserializeJson(doc, raw, DeserializationOption::Filter(filter)) != DeserializationError::Ok) continue;
     uint8_t mask = 0;
@@ -125,6 +128,9 @@ void refreshSubscriptions() {
     // pre-sleep sync), so subscribing implies "connect": true; requiring the
     // flag would make the common case silently defer to the next session.
     if (mask & eventBit(Event::SleepEnter)) connectMask |= eventBit(Event::SleepEnter);
+    // sleep.wake exists only to refresh something over the network while the
+    // reader is otherwise asleep, so it implies "connect" for the same reason.
+    if (mask & eventBit(Event::SleepWake)) connectMask |= eventBit(Event::SleepWake);
     if (mask == 0) continue;
     Subscriber& sub = subscribers[slot++];
     // Lengths checked above, so these copy whole strings.
@@ -132,6 +138,7 @@ void refreshSubscriptions() {
     strncpy(sub.dir, entry.dir.c_str(), sizeof(sub.dir) - 1);
     sub.mask = mask;
     sub.connectMask = connectMask;
+    sub.hasWake = doc["wake"].is<JsonObjectConst>() && (mask & eventBit(Event::SleepWake));
     memcpy(sub.metaKeyHash, metaHashes, sizeof(metaHashes));
     LOG_DBG("PEVT", "%s subscribes mask=0x%02x", sub.name, sub.mask);
   }
@@ -505,6 +512,44 @@ void drain(GfxRenderer* renderer, const size_t maxEvents) {
     }
     LOG_DBG("PEVT", "%s: drained (stalled=%d)", sub.name, stalled);
   }
+}
+
+bool anyWakeSchedule() {
+  for (const auto& sub : subscribers) {
+    if (sub.name[0] != '\0' && sub.hasWake) return true;
+  }
+  return false;
+}
+
+uint32_t nextWakeSeconds() {
+  const time_t now = time(nullptr);
+  uint32_t best = 0;
+  for (const auto& sub : subscribers) {
+    if (sub.name[0] == '\0' || !sub.hasWake) continue;
+    std::string raw;
+    if (!Storage.readFileToString("PEVT", std::string(sub.dir) + "/device.json", MAX_MANIFEST_SIZE, raw)) continue;
+    JsonDocument filter;
+    filter["wake"] = true;
+    filter["config"] = true;
+    JsonDocument doc;
+    if (deserializeJson(doc, raw, DeserializationOption::Filter(filter)) != DeserializationError::Ok) continue;
+    pluginhttp::Headers config;
+    pluginhttp::loadConfigFile(pluginhttp::inPluginDir(sub.dir, doc["config"]["file"] | ""), config);
+    std::string every = doc["wake"]["every"] | "";
+    std::string at = doc["wake"]["at"] | "";
+    for (const auto& kv : config) {
+      pluginhttp::substituteAll(every, kv.first.c_str(), kv.second);
+      pluginhttp::substituteAll(at, kv.first.c_str(), kv.second);
+    }
+    // An unresolved {cfg.KEY} (key missing from config) reads as "off".
+    if (every.find('{') != std::string::npos) every.clear();
+    if (at.find('{') != std::string::npos) at.clear();
+    const uint32_t s = wakeschedule::nextWake(every.c_str(), at.c_str(), now);
+    LOG_DBG("PEVT", "%s wake: every='%s' at='%s' -> %lus", sub.name, every.c_str(), at.c_str(),
+            static_cast<unsigned long>(s));
+    if (s > 0 && (best == 0 || s < best)) best = s;
+  }
+  return best;
 }
 
 }  // namespace pluginevents
