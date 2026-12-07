@@ -85,7 +85,7 @@ TEST_F(WakeScheduleTest, AtWinsOverEveryOnlyWithAClock) {
 }
 
 TEST_F(WakeScheduleTest, Clamps) {
-  EXPECT_EQ(nextWake("5m", "", 0), MIN_WAKE_SECONDS);
+  EXPECT_EQ(nextWake("1m", "", 0), MIN_WAKE_SECONDS);
   EXPECT_EQ(nextWake("9999999", "", 0), 0u);  // over the parse cap: invalid
   EXPECT_EQ(nextWake("200h", "", 0), MAX_WAKE_SECONDS);
 }

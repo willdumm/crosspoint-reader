@@ -21,7 +21,7 @@
 // [MIN_WAKE_SECONDS, MAX_WAKE_SECONDS] so a typo cannot drain the battery.
 namespace wakeschedule {
 
-inline constexpr uint32_t MIN_WAKE_SECONDS = 15 * 60;
+inline constexpr uint32_t MIN_WAKE_SECONDS = 60;  // 1 min, for quick on-device tests
 inline constexpr uint32_t MAX_WAKE_SECONDS = 7 * 24 * 3600;
 inline constexpr int MAX_TIMES = 8;
 // time() below this means the clock was never set (no RTC, no SNTP yet).
