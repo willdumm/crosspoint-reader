@@ -539,8 +539,12 @@ uint32_t nextWakeSeconds() {
     std::string every = doc["wake"]["every"] | "";
     std::string at = doc["wake"]["at"] | "";
     for (const auto& kv : config) {
-      pluginhttp::substituteAll(every, kv.first.c_str(), kv.second);
-      pluginhttp::substituteAll(at, kv.first.c_str(), kv.second);
+      // substituteAll() replaces the literal pattern, so build the full
+      // placeholder (as drain() does): the bare key would turn
+      // "{cfg.refresh_every}" into "{cfg.4h}", which then reads as unresolved.
+      const std::string pattern = "{cfg." + kv.first + "}";
+      pluginhttp::substituteAll(every, pattern.c_str(), kv.second);
+      pluginhttp::substituteAll(at, pattern.c_str(), kv.second);
     }
     // An unresolved {cfg.KEY} (key missing from config) reads as "off".
     if (every.find('{') != std::string::npos) every.clear();
